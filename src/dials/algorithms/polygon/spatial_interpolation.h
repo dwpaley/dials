@@ -145,6 +145,13 @@ namespace dials { namespace algorithms { namespace polygon {
       buf.clear();
       int4 range = quad_grid_range(input, output_size);
       if (range[0] >= range[1] || range[2] >= range[3]) return;
+      // Fast path: bounding box fits inside a single grid cell — no clipping needed.
+      // Cell index follows the same row-major convention as the full loop:
+      // out = ii + jj * output_size[1], where ii = range[0], jj = range[2].
+      if ((range[1] - range[0]) == 1 && (range[3] - range[2]) == 1) {
+        buf.push_back(Match(index, range[0] + range[2] * output_size[1], 1.0));
+        return;
+      }
       double target_area = reverse_quad_inplace_if_backward(input);
       for (std::size_t jj = range[2]; jj < range[3]; ++jj) {
         for (std::size_t ii = range[0]; ii < range[1]; ++ii) {
