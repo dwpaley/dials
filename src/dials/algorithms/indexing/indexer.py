@@ -609,7 +609,15 @@ class Indexer:
                     )
 
                 logger.info("\nIndexed crystal models:")
-                self.show_experiments(experiments, self.reflections, d_min=self.d_min)
+                # Only show experiments for the first cycle - subsequent cycles
+                # already print the same info at the end of the previous cycle
+                # (via the "Refined crystal models" block below). Each
+                # show_experiments call computes rlp.norms() twice on 2M
+                # reflections, so skipping saves ~5-7 s per omitted call.
+                if i_cycle == 0:
+                    self.show_experiments(
+                        experiments, self.reflections, d_min=self.d_min
+                    )
 
                 if self._remove_similar_crystal_models(experiments):
                     have_similar_crystal_models = True
@@ -705,11 +713,13 @@ class Indexer:
                 self.refined_reflections.clean_experiment_identifiers_map()
                 self.unindexed_reflections = unindexed_reflections
 
-                for i, expt in enumerate(self.experiments):
+                if len(self.experiments) == 1:
+                    # Fast path for single experiment: skip expensive select() on
+                    # the full reflection table just to find imageset_id == 0.
+                    expt = self.experiments[0]
                     ref_sel = self.refined_reflections.select(
-                        self.refined_reflections["imageset_id"] == i
+                        self.refined_reflections["id"] >= 0
                     )
-                    ref_sel = ref_sel.select(ref_sel["id"] >= 0)
                     for i_expt in set(ref_sel["id"]):
                         refined_expt = refined_experiments[i_expt]
                         expt.detector = refined_expt.detector
@@ -717,6 +727,19 @@ class Indexer:
                         expt.goniometer = refined_expt.goniometer
                         expt.scan = refined_expt.scan
                         refined_expt.imageset = expt.imageset
+                else:
+                    for i, expt in enumerate(self.experiments):
+                        ref_sel = self.refined_reflections.select(
+                            self.refined_reflections["imageset_id"] == i
+                        )
+                        ref_sel = ref_sel.select(ref_sel["id"] >= 0)
+                        for i_expt in set(ref_sel["id"]):
+                            refined_expt = refined_experiments[i_expt]
+                            expt.detector = refined_expt.detector
+                            expt.beam = refined_expt.beam
+                            expt.goniometer = refined_expt.goniometer
+                            expt.scan = refined_expt.scan
+                            refined_expt.imageset = expt.imageset
 
                 if not (
                     self.all_params.refinement.parameterisation.beam.fix == "all"
