@@ -262,7 +262,6 @@ class Importer:
         :param load_models: Whether to load all models for ExperimentLists
         :return: Unhandled arguments
         """
-        from dxtbx.model.experiment_list import ExperimentListFactory
 
         # If filenames contain wildcards, expand
         args_new = []
