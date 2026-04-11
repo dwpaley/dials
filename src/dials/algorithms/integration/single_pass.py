@@ -259,6 +259,264 @@ class SinglePassExecutor(Executor):
         return self.profile_fitter
 
 
+class SinglePassBlockExecutor(Executor):
+    """Executor for block-parallel single-pass integration (nproc>1).
+
+    Unlike SinglePassExecutor, this class does NOT route reflections to
+    inline-fit or pending queue during process().  It only performs steps 1-9
+    (mask, bg, centroid, sumint, model) and defers all profile fitting to after
+    the frame loop (handled by SinglePassBlockTask).
+
+    No sampler, readiness_tracker, or pending_queue dependencies.
+    """
+
+    __getstate_manages_dict__ = 1
+
+    def __init__(
+        self,
+        experiments,
+        profile_fitter,
+        valid_foreground_threshold: float = 0.75,
+    ) -> None:
+        self.experiments = experiments
+        self.profile_fitter = profile_fitter
+        self.valid_foreground_threshold = valid_foreground_threshold
+        super().__init__()
+
+    def initialize(self, frame0: int, frame1: int, reflections) -> None:
+        """Mirrors SinglePassExecutor.initialize(): find overlaps + log."""
+        reflections.find_overlaps(self.experiments)
+        logger.info(
+            " Block executor: frames %d -> %d, %d reflections",
+            frame0,
+            frame1,
+            len(reflections),
+        )
+
+    def process(self, frame: int, reflections) -> None:
+        """Process one frame batch: steps 1-9 only (no profile fitting).
+
+        Identical to SinglePassExecutor.process() lines 152-192 minus the
+        _handle_fit() call.  Profile fitting is deferred to after the frame
+        loop in SinglePassBlockTask.__call__().
+        """
+        # Steps 1-3: overload / shoebox mask / invalid-pixel flags
+        reflections.is_overloaded(self.experiments)
+        reflections.compute_mask(self.experiments)
+        reflections.contains_invalid_pixels()
+
+        # Step 4: fraction_valid gate -> dont_integrate
+        sbox = reflections["shoebox"]
+        nvalfg = sbox.count_mask_values(MaskCode.Valid | MaskCode.Foreground)
+        nforeg = sbox.count_mask_values(MaskCode.Foreground)
+        reflections.set_flags(
+            nvalfg.as_double() / nforeg.as_double() < self.valid_foreground_threshold,
+            reflections.flags.dont_integrate,
+        )
+
+        # Steps 5-7: background, centroid, summed intensity (full batch)
+        reflections.compute_background(self.experiments)
+        reflections.compute_centroid(self.experiments)
+        reflections.compute_summed_intensity()
+
+        # Unset integrated_sum for dont_integrate reflections.
+        di_mask = reflections.get_flags(reflections.flags.dont_integrate)
+        reflections.unset_flags(di_mask, reflections.flags.integrated_sum)
+
+        # Step 8: num_pixels.* accounting
+        reflections["num_pixels.valid"] = sbox.count_mask_values(MaskCode.Valid)
+        reflections["num_pixels.background"] = sbox.count_mask_values(
+            MaskCode.Valid | MaskCode.Background
+        )
+        reflections["num_pixels.background_used"] = sbox.count_mask_values(
+            MaskCode.Valid | MaskCode.Background | MaskCode.BackgroundUsed
+        )
+        reflections["num_pixels.foreground"] = nvalfg
+
+        # Step 9: reference subset -> modelling only (no fitting here)
+        ref_subset = reflections.select(
+            reflections.get_flags(reflections.flags.reference_spot)
+        )
+        if len(ref_subset) > 0:
+            self.profile_fitter.model(ref_subset)
+
+    def finalize(self) -> None:
+        pass
+
+    def data(self):
+        return self.profile_fitter
+
+    def __getinitargs__(self):
+        return (self.experiments, self.profile_fitter, self.valid_foreground_threshold)
+
+
+class SinglePassBlockTask:
+    """Per-worker task for nproc>1 single-pass integration.
+
+    Builds a local profile model, runs the frame loop over the extended range,
+    finalizes all model cells, fits all reflections, then filters to the core
+    range.  Returns a dials.algorithms.integration.Result.
+    """
+
+    def __init__(
+        self,
+        index,
+        experiments,
+        reflections,
+        extended_range,
+        core_range,
+        num_scan_points,
+    ):
+        self.index = index
+        self.experiments = experiments
+        self.reflections = reflections
+        self.extended_range = extended_range  # (frame0, frame1)
+        self.core_range = core_range  # (frame0, frame1)
+        self.num_scan_points = num_scan_points
+
+    def __call__(self):
+        from time import time
+
+        import dials.algorithms.integration
+        from dials.algorithms.integration.processor import ShoeboxProcessor
+        from dials.algorithms.integration.validation import (
+            ValidatedMultiExpProfileModeller,
+        )
+        from dials.algorithms.profile_model.modeller import MultiExpProfileModeller
+        from dials.array_family import flex
+        from dials.model.data import make_image
+
+        start_time = time()
+
+        # Build local profile modeller (same pattern as ChunkDriver._build_validated_modeller)
+        pf = MultiExpProfileModeller()
+        for expr in self.experiments:
+            pf.add(_make_modeller(expr, self.num_scan_points))
+        profile_fitter = ValidatedMultiExpProfileModeller([pf])
+
+        # Partiality is computed by run_single_pass_parallel() before dispatch.
+
+        # Pre-create fitting output columns (needed for sentinel check below;
+        # compute_fitted_intensity creates them but leaves unfitted reflections
+        # with undefined values)
+        n = len(self.reflections)
+        for col in (
+            "intensity.prf.value",
+            "intensity.prf.variance",
+            "profile.correlation",
+        ):
+            if col not in self.reflections:
+                self.reflections[col] = flex.double(n, 0.0)
+
+        # Create executor
+        executor = SinglePassBlockExecutor(self.experiments, profile_fitter)
+
+        # Slice imageset to extended range (same pattern as processor.Task.__call__)
+        imageset = self.experiments[0].imageset
+        allowed_range = imageset.get_array_range()
+        index0 = self.extended_range[0] - allowed_range[0]
+        index1 = self.extended_range[1] - allowed_range[0]
+        imageset = imageset[index0:index1]
+        frame0, frame1 = imageset.get_array_range()
+
+        # Initialize executor
+        executor.initialize(frame0, frame1, self.reflections)
+
+        # Allocate shoeboxes (not allocated yet)
+        self.reflections["shoebox"] = flex.shoebox(
+            self.reflections["panel"],
+            self.reflections["bbox"],
+            allocate=False,
+            flatten=False,
+        )
+
+        # Create ShoeboxProcessor with save=True to keep shoeboxes for fitting
+        n_panels = len(imageset.get_detector())
+        proc = ShoeboxProcessor(self.reflections, n_panels, frame0, frame1, True)
+
+        # Frame loop
+        import sys
+
+        n_frames = len(imageset)
+        log_interval = max(1, n_frames // 10)
+        for i in range(n_frames):
+            image = imageset.get_corrected_data(i)
+            mask = imageset.get_mask(i)
+            proc.next(make_image(image, mask), executor)
+            del image, mask
+            if (i + 1) % log_interval == 0 or i + 1 == n_frames:
+                print(
+                    f" Worker {self.index}: {i + 1}/{n_frames} frames",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        assert proc.finished(), "ShoeboxProcessor did not finish"
+
+        # Finalize populated model cells (empty cells have uninitialized data
+        # arrays and will assert-fail in finalize_cell)
+        modeller = profile_fitter.modellers[0][0]  # GaussianRSProfileModeller
+        for cell_idx in range(modeller.size()):
+            if modeller.n_reflections(cell_idx) > 0:
+                modeller.finalize_cell(cell_idx)
+
+        # Guard: reflections with xyzcal.px.z outside scan range crash
+        # GridSampler.nearest() (hard assert). Mark them dont_integrate so
+        # compute_fitted_intensity skips them; the sentinel fixup below gives
+        # them variance=-1 and failed_during_profile_fitting, matching two-pass.
+        scan_range = self.experiments[0].scan.get_array_range()
+        z_vals = self.reflections["xyzcal.px"].parts()[2]
+        oob = (z_vals < scan_range[0]) | (z_vals >= scan_range[1])
+        self.reflections.set_flags(oob, self.reflections.flags.dont_integrate)
+
+        # Fit ALL reflections using the raw MultiExpProfileModeller
+        self.reflections.compute_fitted_intensity(profile_fitter.modellers[0])
+
+        # Clear the temporary dont_integrate guard so it doesn't pollute flags
+        self.reflections.unset_flags(oob, self.reflections.flags.dont_integrate)
+
+        # Deallocate shoeboxes
+        del self.reflections["shoebox"]
+
+        # Boundary sentinel fixup (same as ChunkDriver.run() lines 423-429)
+        prf_var = self.reflections["intensity.prf.variance"]
+        prf_flag = self.reflections.get_flags(self.reflections.flags.integrated_prf)
+        never_fitted = (prf_var == 0.0) & ~prf_flag
+        prf_var.set_selected(never_fitted, -1.0)
+        self.reflections.set_flags(
+            never_fitted, self.reflections.flags.failed_during_profile_fitting
+        )
+
+        # Filter to core range using xyzcal.px z coordinate.
+        # First worker also claims reflections with z < scan_lo (scan-start
+        # partials whose predicted centroid is before frame 0).
+        xyz = self.reflections["xyzcal.px"]
+        z_vals = xyz.parts()[2]
+        core_lo, core_hi = self.core_range
+        orphan = (
+            z_vals < scan_range[0]
+            if core_lo == scan_range[0]
+            else flex.bool(len(z_vals), False)
+        )
+        if core_hi == scan_range[1]:
+            keep = (z_vals >= core_lo) | orphan
+        else:
+            keep = ((z_vals >= core_lo) & (z_vals < core_hi)) | orphan
+        self.reflections = self.reflections.select(keep)
+
+        # Finalize executor
+        executor.finalize()
+
+        return dials.algorithms.integration.Result(
+            index=self.index,
+            reflections=self.reflections,
+            data=profile_fitter,
+            read_time=0,
+            extract_time=proc.extract_time(),
+            process_time=proc.process_time(),
+            total_time=time() - start_time,
+        )
+
+
 def _build_sampler(experiments, num_scan_points: int):
     """Construct GridSampler matching production defaults (scan_step=5)."""
     from dials.algorithms.profile_model.modeller import GridSampler
@@ -399,13 +657,17 @@ class ChunkDriver:
         proc = ShoeboxProcessor(self.master, n_panels, scan_lo, scan_hi, False)
 
         # Process all frames sequentially — each frame read exactly once
-        for i in range(scan_hi - scan_lo):
+        total = scan_hi - scan_lo
+        log_interval = max(1, total // 10)
+        for i in range(total):
             image = imageset.get_corrected_data(i)
             mask = imageset.get_mask(i)
             proc.next(make_image(image, mask), executor)
             del image, mask
             # Eagerly finalize slices whose contributions are complete
             self._maybe_finalize_slices(scan_lo + i + 1)
+            if (i + 1) % log_interval == 0 or i + 1 == total:
+                logger.info(" Processed %d/%d frames", i + 1, total)
 
         assert proc.finished(), "ShoeboxProcessor did not finish"
         del self.master["shoebox"]
@@ -495,3 +757,151 @@ class ChunkDriver:
             cell_lo,
             cell_hi - 1,
         )
+
+
+def run_single_pass_parallel(experiments, reflections, params, nproc):
+    """Run single-pass integration in parallel with block splitting.
+
+    Computes overlapping frame ranges for each worker, dispatches
+    SinglePassBlockTask instances via multiprocessing, and assembles
+    the combined reflections and profile modeller.
+
+    Args:
+        experiments: ExperimentList (single experiment)
+        reflections: reflection_table with bbox, xyzcal.px, etc.
+        params: Parameters object (from integrator.py)
+        nproc: int, number of worker processes
+
+    Returns:
+        (combined_reflections, combined_modeller)
+        where combined_modeller is a ValidatedMultiExpProfileModeller
+        accumulated from all workers.
+    """
+    from dials.algorithms.integration.processor import execute_parallel_task
+    from dials.util.log import rehandle_cached_records
+    from dials.util.mp import multi_node_parallel_map
+
+    # 1. Extract scan parameters
+    scan = experiments[0].scan
+    scan_lo, scan_hi = scan.get_array_range()
+    total_frames = scan_hi - scan_lo
+
+    # 2. Compute slice geometry (same as ChunkDriver)
+    sw = ChunkDriver.SLICE_WIDTH_FRAMES
+    num_scan_points = (total_frames + sw - 1) // sw
+
+    # 3. Compute overlap
+    # Model overlap: one full z-slice (GridSampler's +/-1 z-fanout)
+    model_overlap = sw
+
+    # Bbox overlap: 99th percentile of bbox z-widths
+    bbox = reflections["bbox"]
+    z0_col, z1_col = bbox.parts()[4], bbox.parts()[5]
+    frame_widths = z1_col - z0_col
+    sorted_widths = sorted(frame_widths)
+    bbox_overlap = int(sorted_widths[int(0.99 * len(sorted_widths))])
+
+    overlap = model_overlap + bbox_overlap
+
+    # Clamp nproc if scan is too short; return None to signal caller
+    # should fall back to the serial ChunkDriver path
+    if nproc * 2 > total_frames:
+        nproc = max(1, total_frames // 2)
+    if nproc < 2:
+        return None, None
+
+    # 4. Compute core ranges (evenly divide total_frames)
+    core_size = total_frames // nproc
+    remainder = total_frames % nproc
+    core_ranges = []
+    start = scan_lo
+    for i in range(nproc):
+        size = core_size + (1 if i < remainder else 0)
+        core_ranges.append((start, start + size))
+        start += size
+
+    # 5. Compute extended ranges (core +/- overlap, clipped to scan bounds)
+    extended_ranges = []
+    for core_lo, core_hi in core_ranges:
+        ext_lo = max(scan_lo, core_lo - overlap)
+        ext_hi = min(scan_hi, core_hi + overlap)
+        extended_ranges.append((ext_lo, ext_hi))
+
+    # 6. Compute partiality (needed before worker selection)
+    reflections.compute_partiality(experiments)
+
+    # 7. Select reflections per worker and create tasks
+    tasks = []
+    bbox = reflections["bbox"]
+    z0_col, z1_col = bbox.parts()[4], bbox.parts()[5]
+    for i in range(nproc):
+        ext_lo, ext_hi = extended_ranges[i]
+        core_lo, core_hi = core_ranges[i]
+        # Strict containment: bbox fully within extended range
+        sel = (z0_col >= ext_lo) & (z1_col <= ext_hi)
+        worker_refls = reflections.select(sel)
+        if len(worker_refls) == 0:
+            continue
+        task = SinglePassBlockTask(
+            index=i,
+            experiments=experiments,
+            reflections=worker_refls,
+            extended_range=(ext_lo, ext_hi),
+            core_range=(core_lo, core_hi),
+            num_scan_points=num_scan_points,
+        )
+        tasks.append(task)
+
+    logger.info(
+        " Parallel single-pass: %d workers, %d frames, overlap=%d",
+        len(tasks),
+        total_frames,
+        overlap,
+    )
+
+    # 8. Dispatch via multi_node_parallel_map
+    results = []
+    n_tasks = len(tasks)
+
+    def process_output(result_pair):
+        rehandle_cached_records(result_pair[1])
+        results.append(result_pair[0])
+        logger.info(" Worker %d/%d complete", len(results), n_tasks)
+
+    multi_node_parallel_map(
+        func=execute_parallel_task,
+        iterable=tasks,
+        njobs=1,
+        nproc=nproc,
+        callback=process_output,
+        cluster_method="multiprocessing",
+        preserve_order=True,
+    )
+
+    # 9. Assemble results
+    if not results:
+        return None, None
+    results.sort(key=lambda r: r.index)
+
+    # Combine reflections
+    combined = results[0].reflections
+    for r in results[1:]:
+        combined.extend(r.reflections)
+
+    # Accumulate modellers for report
+    combined_modeller = None
+    for r in results:
+        if r.data is None:
+            continue
+        if combined_modeller is None:
+            combined_modeller = r.data
+        else:
+            combined_modeller.accumulate(r.data)
+
+    logger.info(
+        " Parallel single-pass complete: %d reflections from %d workers",
+        len(combined),
+        len(results),
+    )
+
+    return combined, combined_modeller

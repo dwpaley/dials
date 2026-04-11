@@ -183,11 +183,17 @@ def generate_phil_scope():
         .help = "The integrator to use."
         .expert_level=3
 
-      single_pass = False
-        .type = bool
-        .help = "Use the experimental single-pass modeller-integrator (Phase 3 MVP). "
-                "Requires len(experiments) == 1 and profile validation off. "
-                "Two-pass fallback: integration.single_pass=False (default)."
+      single_pass {
+        enable = False
+          .type = bool
+          .help = "Use the experimental single-pass modeller-integrator. "
+                  "Two-pass fallback: integration.single_pass.enable=False (default)."
+        boundary = *full legacy
+          .type = choice
+          .help = "Shoebox boundary handling. full: process complete shoeboxes (default, "
+                  "best science). legacy: apply two-pass job-list splitting at boundaries "
+                  "for bit-identical comparison with two-pass output."
+      }
 
       profile {
 
@@ -386,7 +392,8 @@ class Parameters:
         self.profile = Parameters.Profile()
         self.debug_reference_filename = "reference_profiles.pickle"
         self.debug_reference_output = False
-        self.integrator_single_pass = False
+        self.integrator_single_pass_enable = False
+        self.integrator_single_pass_boundary = "full"
 
     @staticmethod
     def from_phil(params):
@@ -434,7 +441,8 @@ class Parameters:
         result.integration.debug.separate_files = params.debug.separate_files
         result.integration.summation = params.summation
         result.integration.integrator = params.integrator
-        result.integrator_single_pass = params.single_pass
+        result.integrator_single_pass_enable = params.single_pass.enable
+        result.integrator_single_pass_boundary = params.single_pass.boundary
 
         result.debug_reference_filename = params.debug.reference.filename
         result.debug_reference_output = params.debug.reference.output
@@ -1194,18 +1202,46 @@ class Integrator:
         # Initialize reflections (computes bbox, zeta, d, filters)
         self.initialize_reflections(self.experiments, self.params, self.reflections)
 
-        # Run the single-pass driver
-        from dials.algorithms.integration.single_pass import ChunkDriver
+        # Resolve nproc
+        import libtbx
 
-        driver = ChunkDriver(self.experiments, self.reflections, self.params)
-        self.reflections = driver.run()
+        nproc = self.params.integration.mp.nproc
+        if nproc is libtbx.Auto:
+            from dials.util.system import CPU_COUNT
 
-        # Finalize the profile modeller and build report.
-        # ValidatedMultiExpProfileModeller.finalize() copies, accumulates, and
-        # finalizes; finalized_model() returns the inner MultiExpProfileModeller
-        # which has valid()/coord()/data() that ProfileModelReport needs.
-        driver._profile_fitter.finalize()
-        finalized_fitter = driver._profile_fitter.finalized_model()
+            nproc = CPU_COUNT
+        if nproc < 1:
+            nproc = 1
+
+        # Apply two-pass job-list splitting if legacy boundary mode
+        if self.params.integrator_single_pass_boundary == "legacy":
+            logger.info(" Applying two-pass job-list splitting (legacy boundary mode)")
+            self.reflections = _apply_legacy_split(
+                self.experiments, self.reflections, self.params, nproc
+            )
+
+        use_parallel = False
+        if nproc > 1:
+            from dials.algorithms.integration.single_pass import (
+                run_single_pass_parallel,
+            )
+
+            result, combined_modeller = run_single_pass_parallel(
+                self.experiments, self.reflections, self.params, nproc
+            )
+            if result is not None:
+                use_parallel = True
+                self.reflections = result
+                combined_modeller.finalize()
+                finalized_fitter = combined_modeller.finalized_model()
+
+        if not use_parallel:
+            from dials.algorithms.integration.single_pass import ChunkDriver
+
+            driver = ChunkDriver(self.experiments, self.reflections, self.params)
+            self.reflections = driver.run()
+            driver._profile_fitter.finalize()
+            finalized_fitter = driver._profile_fitter.finalized_model()
         reference = self.reflections.select(
             self.reflections.get_flags(self.reflections.flags.reference_spot)
         )
@@ -1231,7 +1267,7 @@ class Integrator:
         """
         Integrate the data
         """
-        if self.params.integrator_single_pass:
+        if self.params.integrator_single_pass_enable:
             return self.integrate_single_pass()
 
         # Ensure we get the same random sample each time
@@ -1671,6 +1707,32 @@ class Integrator3DThreaded:
         else:
             raise RuntimeError("Experiments must be all sequences or all stills")
         return tabulate(rows, headers="firstrow")
+
+
+def _apply_legacy_split(experiments, reflections, params, nproc):
+    """Apply two-pass job-list splitting at boundaries.
+
+    Constructs the same overlapping-block job structure as the standard
+    two-pass integrator and splits reflections whose bboxes straddle job
+    boundaries into partial rows.  This makes single-pass output
+    bit-comparable to two-pass at boundaries.
+    """
+    from dials.algorithms.integration.processor import _Manager
+
+    mgr = _Manager(experiments, reflections, params.integration)
+    mgr.params.mp.nproc = nproc
+    mgr.compute_jobs()
+    num_before = len(mgr.reflections)
+    mgr.split_reflections()
+    num_after = len(mgr.reflections)
+    if num_after > num_before:
+        logger.info(
+            " Split %d reflections at job boundaries (%d -> %d)",
+            num_after - num_before,
+            num_before,
+            num_after,
+        )
+    return mgr.reflections
 
 
 def create_integrator(params, experiments, reflections):
