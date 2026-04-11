@@ -183,6 +183,12 @@ def generate_phil_scope():
         .help = "The integrator to use."
         .expert_level=3
 
+      single_pass = False
+        .type = bool
+        .help = "Use the experimental single-pass modeller-integrator (Phase 3 MVP). "
+                "Requires len(experiments) == 1 and profile validation off. "
+                "Two-pass fallback: integration.single_pass=False (default)."
+
       profile {
 
         fitting = True
@@ -380,6 +386,7 @@ class Parameters:
         self.profile = Parameters.Profile()
         self.debug_reference_filename = "reference_profiles.pickle"
         self.debug_reference_output = False
+        self.integrator_single_pass = False
 
     @staticmethod
     def from_phil(params):
@@ -427,6 +434,7 @@ class Parameters:
         result.integration.debug.separate_files = params.debug.separate_files
         result.integration.summation = params.summation
         result.integration.integrator = params.integrator
+        result.integrator_single_pass = params.single_pass
 
         result.debug_reference_filename = params.debug.reference.filename
         result.debug_reference_output = params.debug.reference.output
@@ -1164,10 +1172,68 @@ class Integrator:
                 profile_fitter = finalized_profile_fitter
         return profile_fitter
 
+    def integrate_single_pass(self):
+        """Single-pass integration: model + fit in one scan traversal."""
+        import random
+
+        random.seed(0)
+
+        # Init reports
+        self.profile_model_report = None
+        self.integration_report = None
+
+        # Preflights
+        assert len(self.experiments) == 1, "single-pass MVP: single experiment only"
+
+        # Heading
+        logger.info("=" * 80)
+        logger.info("")
+        logger.info(heading("Single-pass integration"))
+        logger.info("")
+
+        # Initialize reflections (computes bbox, zeta, d, filters)
+        self.initialize_reflections(self.experiments, self.params, self.reflections)
+
+        # Run the single-pass driver
+        from dials.algorithms.integration.single_pass import ChunkDriver
+
+        driver = ChunkDriver(self.experiments, self.reflections, self.params)
+        self.reflections = driver.run()
+
+        # Finalize the profile modeller and build report.
+        # ValidatedMultiExpProfileModeller.finalize() copies, accumulates, and
+        # finalizes; finalized_model() returns the inner MultiExpProfileModeller
+        # which has valid()/coord()/data() that ProfileModelReport needs.
+        driver._profile_fitter.finalize()
+        finalized_fitter = driver._profile_fitter.finalized_model()
+        reference = self.reflections.select(
+            self.reflections.get_flags(self.reflections.flags.reference_spot)
+        )
+        self.profile_model_report = ProfileModelReport(
+            self.experiments, finalized_fitter, reference
+        )
+        logger.info("")
+        logger.info(self.profile_model_report.as_str(prefix=" "))
+
+        # Integration report
+        self.integration_report = IntegrationReport(self.experiments, self.reflections)
+        logger.info("")
+        logger.info(self.integration_report.as_str(prefix=" "))
+
+        # Finalize (computes corrections for rotation data)
+        self.reflections, self.experiments = self.finalize_reflections(
+            self.reflections, self.experiments, self.params
+        )
+
+        return self.reflections
+
     def integrate(self):
         """
         Integrate the data
         """
+        if self.params.integrator_single_pass:
+            return self.integrate_single_pass()
+
         # Ensure we get the same random sample each time
         random.seed(0)
 
