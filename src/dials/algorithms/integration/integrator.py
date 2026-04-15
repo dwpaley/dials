@@ -183,7 +183,7 @@ def generate_phil_scope():
         .help = "The integrator to use."
         .expert_level=3
 
-      single_pass = False
+      single_pass = True
         .type = bool
         .help = "Use the experimental single-pass modeller-integrator (Phase 3 MVP). "
                 "Requires len(experiments) == 1 and profile validation off. "
